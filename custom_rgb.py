@@ -39,7 +39,7 @@ def process(image,value,validate,apply):
 
 
 def editor(app):
-    from image_processing_review_ui import ProcessingParams,MODE_LABELS,GRAY_MORPHOLOGY_LABELS
+    from image_processing_review_ui import ProcessingParams,MODE_LABELS,GRAY_MORPHOLOGY_LABELS,GRAY_MORPHOLOGY_FROM_LABEL
     from image_review_workspace import read_params
     from advanced_processing import CONTROLS
     if app.record():messagebox.showinfo('參數鎖定','請切換到未標註圖片再調整');return
@@ -57,6 +57,10 @@ def editor(app):
         tab=ttk.Frame(tabs);tabs.add(tab,text=c+' 通道')
         canvas=tk.Canvas(tab);bar=ttk.Scrollbar(tab,orient='vertical',command=canvas.yview);bar.pack(side='right',fill='y');canvas.pack(fill='both',expand=True);canvas.configure(yscrollcommand=bar.set)
         panel=ttk.Frame(canvas,padding=10);canvas.create_window((0,0),window=panel,anchor='nw');panel.bind('<Configure>',lambda e,cv=canvas:cv.configure(scrollregion=cv.bbox('all')))
+        def _on_wheel(e,cv=canvas):
+            cv.yview_scroll(int(-1*(e.delta/120)),'units')
+        canvas.bind('<Enter>',lambda e,fn=_on_wheel:canvas.bind_all('<MouseWheel>',fn))
+        canvas.bind('<Leave>',lambda e:canvas.unbind_all('<MouseWheel>'))
         mode=tk.StringVar(value=options[data[c]['mode']]);modes[c]=mode
         ttk.Combobox(panel,textvariable=mode,values=list(options.values()),state='readonly',width=45).pack(fill='x')
         banks[c]={}
@@ -68,7 +72,7 @@ def editor(app):
             slider=ttk.Scale(panel,from_=lo,to=hi,command=lambda v,var=var,integer=integer:var.set(int(round(float(v))) if integer else round(float(v),2)))
             slider.set(var.get());slider.pack(fill='x');var.trace_add('write',lambda *_,v=var,s=slider:app.sync_slider(v,s))
         inv=tk.BooleanVar(value=raw['invert']);banks[c]['invert']=inv;ttk.Checkbutton(panel,text='二值化反相',variable=inv).pack(anchor='w')
-        morph=tk.StringVar(value=raw['gray_morphology']);banks[c]['gray_morphology']=morph;ttk.Combobox(panel,textvariable=morph,values=list(GRAY_MORPHOLOGY_LABELS),state='readonly',width=40).pack(fill='x')
+        morph=tk.StringVar(value=GRAY_MORPHOLOGY_LABELS.get(raw['gray_morphology'],raw['gray_morphology']));banks[c]['gray_morphology']=morph;ttk.Combobox(panel,textvariable=morph,values=list(GRAY_MORPHOLOGY_LABELS.values()),state='readonly',width=40).pack(fill='x')
         ttk.Label(panel,text='HSV 專用：H 0–179；S/V 0–255').pack(anchor='w',pady=8)
         for k,default,hi in [('h_low',90,179),('h_high',140,179),('s_low',60,255),('s_high',255,255),('v_low',30,255),('v_high',255,255)]:
             var=tk.IntVar(value=raw.get(k,default));banks[c][k]=var
@@ -82,6 +86,7 @@ def editor(app):
         result={}
         for c in 'RGB':
             raw={k:v.get() for k,v in banks[c].items()};raw['mode']=next(k for k,v in options.items() if v==modes[c].get())
+            raw['gray_morphology']=GRAY_MORPHOLOGY_FROM_LABEL.get(raw['gray_morphology'],raw['gray_morphology'])
             if raw['mode']!='HSV Filter':raw={k:v for k,v in raw.items() if k not in ('h_low','h_high','s_low','s_high','v_low','v_high')}
             else:raw={k:v for k,v in raw.items() if k in ('mode','h_low','h_high','s_low','s_high','v_low','v_high')}
             result[c]=raw
@@ -100,10 +105,10 @@ def editor(app):
     def stop_pending():
         if pending[0] is not None:win.after_cancel(pending[0]);pending[0]=None
     def cancel():
-        stop_pending();app.set_params(original);win.destroy();app.schedule_update(1)
+        stop_pending();win.unbind_all('<MouseWheel>');app.set_params(original);win.destroy();app.schedule_update(1)
     def save():
         try:
-            stop_pending();publish();win.destroy()
+            stop_pending();publish();win.unbind_all('<MouseWheel>');win.destroy()
         except Exception as exc:messagebox.showerror('參數錯誤',str(exc),parent=win)
     for c in 'RGB':
         modes[c].trace_add('write',changed)
