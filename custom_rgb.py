@@ -35,6 +35,9 @@ def process(image,value,validate,apply):
             out=apply_layers(image.copy(),json.dumps([stage]),validate,apply)
         else:out=apply(image.copy(),validate(raw))
         planes[c]=cv2.cvtColor(out,cv2.COLOR_BGR2GRAY) if out.ndim==3 else out
+    import numpy as np
+    if any(v.dtype==np.uint16 for v in planes.values()):
+        planes={k:(np.rint(v.astype(np.float32)*(4095/255)).astype(np.uint16) if v.dtype==np.uint8 else v) for k,v in planes.items()}
     return cv2.merge([planes['B'],planes['G'],planes['R']])
 
 
@@ -42,7 +45,6 @@ def editor(app):
     from image_processing_review_ui import ProcessingParams,MODE_LABELS,GRAY_MORPHOLOGY_LABELS,GRAY_MORPHOLOGY_FROM_LABEL
     from image_review_workspace import read_params
     from advanced_processing import CONTROLS
-    if app.record():messagebox.showinfo('參數鎖定','請切換到未標註圖片再調整');return
     try:data=copy.deepcopy(decode(app.rgb_json_var.get(),read_params))
     except Exception as exc:messagebox.showerror('通道設定錯誤',str(exc));return
     original=copy.deepcopy(app.params())

@@ -59,6 +59,8 @@ def gaussian_filter(image, sigma, order=(0,0)):
     return cv2.sepFilter2D(image,cv2.CV_32F,kernel(order[1]),kernel(order[0]),borderType=cv2.BORDER_REFLECT)
 
 ADVANCED_MODES = {
+    'Clean 1D AlongSub': '方向性消紋（Clean 1D AlongSub）',
+    'Capped 1D AlongSub': '限幅消紋（Capped 1D AlongSub）',
     'Bright Band Pinholes': '亮帶針孔候選',
     'Feature Stack': '三通道合成（灰階＋暗斑＋紋理）',
     'Hessian Dark Blobs': 'Hessian 多尺度暗斑',
@@ -67,6 +69,9 @@ ADVANCED_MODES = {
     'RANSAC Subpixel Edge': 'RANSAC 亞像素邊界（診斷圖）',
 }
 CONTROLS = [
+    ('Capped 消紋限幅 ×MAD','capped_mad',2.0,0,8),
+    ('Capped 燈帶 sigma X','illum_sigma_x',14.0,.1,100),
+    ('Capped 燈帶 sigma Y','illum_sigma_y',48.0,.1,200),
     ('最小尺度 sigma','feature_sigma',1.0,.5,8),
     ('最大尺度 sigma','feature_sigma_max',3.0,.5,12),
     ('張量鄰域 rho','tensor_rho',4.0,1,20),
@@ -139,6 +144,15 @@ def edge_analysis(gray,p,diagnostics=None):
 
 def advanced_processing(gray,p,raw_response=False):
     validate_advanced(p)
+    if p.mode=='Clean 1D AlongSub':
+        from clean_alongsub import clean_1d_alongsub
+        out,_,_,_=clean_1d_alongsub(gray.astype(np.float32)*(4095.0/255.0))
+        return cv2.cvtColor(out,cv2.COLOR_GRAY2BGR)
+    if p.mode=='Capped 1D AlongSub':
+        from capped_alongsub import capped_1d_alongsub
+        out,*_=capped_1d_alongsub(gray.astype(np.float32)*(4095.0/255.0),
+            illum_sigma_x=p.illum_sigma_x,illum_sigma_y=p.illum_sigma_y,cap_mad=p.capped_mad)
+        return cv2.cvtColor(out,cv2.COLOR_GRAY2BGR)
     if p.mode=='Bright Band Pinholes':
         from pinhole_processing import process
         return process(gray,p)

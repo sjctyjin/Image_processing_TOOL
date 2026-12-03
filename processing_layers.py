@@ -40,7 +40,10 @@ def apply_layers(image,value,validate,process,original=None):
             source=original if modern and p.mode=='Original' and original is not None else image
             image=process(source,p)
         else:
-            hsv=cv2.cvtColor(image,cv2.COLOR_BGR2HSV)
+            if image.dtype==np.uint16:
+                hsv=cv2.cvtColor(image.astype(np.float32)/4095,cv2.COLOR_BGR2HSV)
+                hsv*=np.array([.5,255,255],np.float32)
+            else:hsv=cv2.cvtColor(image,cv2.COLOR_BGR2HSV)
             h,s,v=cv2.split(hsv)
             hue=((h>=stage['h_low'])&(h<=stage['h_high'])) if stage['h_low']<=stage['h_high'] else ((h>=stage['h_low'])|(h<=stage['h_high']))
             mask=(hue&(s>=stage['s_low'])&(s<=stage['s_high'])&(v>=stage['v_low'])&(v<=stage['v_high'])).astype(np.uint8)*255
@@ -49,8 +52,6 @@ def apply_layers(image,value,validate,process,original=None):
 
 
 def editor(app,index,Params,labels,validate):
-    if app.record():
-        messagebox.showinfo('參數已鎖定','已標註圖片不可修改圖層；請先切換到未標註圖片。');return
     stages=decode(app.pipeline_json_var.get(),validate)
     while len(stages)<2:stages.append(dict(enabled=False,kind='process',params=asdict(Params(mode='Original'))))
     old=stages[index]

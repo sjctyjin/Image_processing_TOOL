@@ -1,6 +1,36 @@
 """Processed-image annotations; positive-only YOLO exports without Ultralytics."""
 from __future__ import annotations
 import copy, hashlib, json, math, queue, shutil, tempfile, threading, uuid
+import cv2
+import numpy as np
+
+
+class ViewTile:
+    """Virtual full-image geometry; only visible enlarged pixels become a Tk photo."""
+    def __init__(self,image,scale):
+        self.image=image
+        h,w=image.shape[:2]
+        self.w,self.h=max(1,round(w*scale)),max(1,round(h*scale))
+        self.photo=None
+    def width(self):return self.w
+    def height(self):return self.h
+    def paint(self,c):
+        ox=max(0,int(c.canvasx(0)));oy=max(0,int(c.canvasy(0)))
+        width=min(c.winfo_width()+1,self.w-ox);height=min(c.winfo_height()+1,self.h-oy)
+        if min(width,height)<1:return
+        h,w=self.image.shape[:2]
+        if self.w<w:
+            if self.photo is not None:return
+            tile=cv2.resize(self.image,(self.w,self.h),interpolation=cv2.INTER_AREA)
+            ox=oy=0
+        else:
+            xs=np.minimum((np.arange(ox,ox+width,dtype=np.int64)*w)//self.w,w-1)
+            ys=np.minimum((np.arange(oy,oy+height,dtype=np.int64)*h)//self.h,h-1)
+            tile=self.image[ys[:,None],xs]
+        self.photo=photo_from_bgr(tile)
+        c.delete('preview_tile')
+        c.create_image(ox,oy,image=self.photo,anchor='nw',tags='preview_tile')
+        c.tag_lower('preview_tile')
 from dataclasses import asdict, fields
 from review_diagnostics import start as start_diagnostics, traced, span, log, BUILD
 from datetime import datetime
@@ -74,6 +104,20 @@ def validate_boxes(boxes,w,h,names):
         if not(0<=x1<x2<=w and 0<=y1<y2<=h): raise ValueError('框必須在圖片內，且面積大於零')
 
 
+LINK_FILE='image_review_workspace_link.json'
+
+def linked_workspace(source):
+    link=Path(source)/LINK_FILE
+    if not link.is_file():return None
+    data=json.loads(link.read_text(encoding='utf-8-sig'))
+    if data.get('version')!=1 or not isinstance(data.get('workspace'),str) or not Path(data['workspace']).is_absolute():
+        raise ValueError('工作區位置紀錄格式不正確')
+    ws=Workspace(data['workspace'])
+    if Path(ws.data['source']).resolve()!=Path(source).resolve():
+        raise ValueError('紀錄指向其他原圖資料夾的工作區')
+    return ws
+
+
 class Workspace:
     @traced('workspace.create_or_load')
     def __init__(self,root,source=None,recursive=False):
@@ -93,7 +137,21 @@ class Workspace:
         names=self.data['classes']
         if not names or any(not isinstance(n,str) or not n.strip() for n in names) or len(set(names))!=len(names): raise ValueError('類別清單無效')
         for rec in self.data['records'].values():
-            validate_boxes(rec['boxes'],rec['width'],rec['height'],names); read_params(rec['params']); self.sample_path(rec)
+            validate_boxes(rec['boxes'],rec['width'],rec['height'],names)
+        if 'default_params' not in self.data:
+            legacy=next((r['params'] for r in self.data['records'].values() if 'params' in r),None)
+            if legacy:self.data['default_params']=legacy
+        if any('sample' in r for r in self.data['records'].values()):
+            backup=self.root/'project.before-shared-recipe.json'
+            if not backup.exists():shutil.copyfile(file,backup)
+            for r in self.data['records'].values():
+                r.pop('sample',None);r.pop('params',None)
+    def set_recipe(self,p):
+        raw=asdict(p)
+        if raw!=self.data.get('default_params'):
+            updated=dict(self.data,default_params=raw)
+            atomic_json(self.root/'project.json',updated)
+            self.data=updated
     def save(self): atomic_json(self.root/'project.json',self.data)
     def delete_class(self,class_id):
         names=self.data['classes']
@@ -124,20 +182,47 @@ class Workspace:
         key=str(Path(source).resolve()); old=copy.deepcopy(self.data['records'])
         if boxes:
             h,w=image.shape[:2]; validate_boxes(boxes,w,h,self.data['classes'])
-            with span('snapshot.hash',shape=image.shape,nbytes=image.nbytes):
-                digest=hashlib.sha256(image.tobytes()+str(image.shape).encode()).hexdigest()
-            relative=f'samples/{digest}.png'; path=self.root/relative; path.parent.mkdir(exist_ok=True)
-            if not path.exists():
-                tmp=path.with_name(digest+'.tmp.png')
-                if not cv_imwrite(tmp,image): raise IOError('無法儲存處理图')
-                tmp.replace(path)
-            self.data['records'][key]={'sample':relative,'width':w,'height':h,'params':asdict(params),'boxes':copy.deepcopy(boxes)}
+            self.data['records'][key]={'width':w,'height':h,'boxes':copy.deepcopy(boxes)}
+            self.data['default_params']=asdict(params)
         else: self.data['records'].pop(key,None)
         try:self.save()
         except Exception:self.data['records']=old;raise
 
 
-def export_dataset(workspace,destination,val_fraction=.2,progress=None,cancel=None):
+
+
+def tile_offsets(length,overlap):
+    if length<1024:raise ValueError('影像寬高都必須至少 1024 px；不會自動補邊或放大')
+    stride=1024-round(1024*overlap/100)
+    positions=list(range(0,length-1024+1,stride))
+    if positions[-1]!=length-1024:positions.append(length-1024)
+    return positions
+
+def export_tiles(files,dest,overlap,cancel,progress):
+    if not 0<=overlap<=75:raise ValueError('重疊率必須介於 0–75%')
+    stage=Path(tempfile.mkdtemp(prefix='.tiles-',dir=dest.parent)); entries={}
+    try:
+        for i,path in enumerate(files):
+            raw=cv2.imdecode(np.fromfile(path,dtype=np.uint8),cv2.IMREAD_UNCHANGED)
+            if raw is None or raw.dtype not in (np.uint8,np.uint16):raise ValueError(f'不支援的影像：{path}')
+            h,w=raw.shape[:2]
+            if min(w,h)<1024:raise ValueError(f'{path.name}：{w}×{h} 小於切片尺寸')
+            for y in tile_offsets(h,overlap):
+                for x in tile_offsets(w,overlap):
+                    if cancel.is_set():raise InterruptedError('已取消切圖')
+                    name=f'{path.stem[:48]}_{i:06d}_x{x}_y{y}.png'
+                    ok,buf=cv2.imencode('.png',raw[y:y+1024,x:x+1024])
+                    if not ok:raise IOError(name)
+                    buf.tofile(stage/name)
+                    entries[name]={'source':str(path.resolve()),'x':x,'y':y,'source_size':[w,h]}
+            progress(i+1,len(files))
+        atomic_json(stage/'tile_sources.json',{'tile_size':1024,'overlap_percent':overlap,'tiles':entries})
+        stage.rename(dest);return dest
+    finally:
+        if stage.exists():shutil.rmtree(stage)
+
+def export_dataset(workspace,destination,val_fraction=.2,progress=None,cancel=None,recipe=None):
+    if recipe is None:recipe=read_params(workspace.data['default_params'])
     dest=Path(destination).resolve(); records=copy.deepcopy(workspace.data['records']); names=list(workspace.data['classes'])
     if len(records)<2: raise ValueError('至少需要兩張已標註圖片，train / val 才能各有資料')
     if not 0<val_fraction<1: raise ValueError('驗證比例無效')
@@ -148,22 +233,34 @@ def export_dataset(workspace,destination,val_fraction=.2,progress=None,cancel=No
         for split in ('train','val'):
             for kind in ('images','labels'): (stage/kind/split).mkdir(parents=True)
         keys=sorted(records,key=lambda k:hashlib.sha256(k.encode()).hexdigest())
-        nval=max(1,min(len(keys)-1,round(len(keys)*val_fraction))); manifest=[]
+        index=Path(workspace.data['source'])/'tile_sources.json'
+        tiles=json.loads(index.read_text(encoding='utf-8'))['tiles'] if index.exists() else None
+        groups={k:(tiles[Path(k).name]['source'] if tiles is not None else k) for k in keys}
+        originals=sorted(set(groups.values()),key=lambda k:hashlib.sha256(k.encode()).hexdigest())
+        if len(originals)<2:raise ValueError('至少需標註來自兩張不同原圖的切片，才能分開 train / val')
+        nval=max(1,min(len(originals)-1,round(len(originals)*val_fraction)))
+        val_groups=set(originals[:nval]);manifest=[]
         for i,key in enumerate(keys):
             if cancel and cancel.is_set(): raise InterruptedError('已取消；未產生訓練資料集')
             rec=records[key]; w,h=rec['width'],rec['height']; validate_boxes(rec['boxes'],w,h,names)
-            src=workspace.sample_path(rec); img=cv_imread(src)
-            if img is None or img.shape[:2]!=(h,w):raise ValueError(f'處理圖損壞：{src}')
-            split='val' if i<nval else 'train'; stem=hashlib.sha256(key.encode()).hexdigest()[:24]
-            shutil.copyfile(src,stage/'images'/split/(stem+'.png')); lines=[]
+            src=Path(key)
+            img=cv_imread(src)
+            if img is None or img.shape[:2]!=(h,w):raise ValueError(f'原圖無法讀取或尺寸與標註不符：{src}')
+            split='val' if groups[key] in val_groups else 'train'; stem=hashlib.sha256(key.encode()).hexdigest()[:24]
+            target=stage/'images'/split/(stem+'.png')
+            processed=apply_processing(img,recipe)
+            if processed.shape[:2]!=(h,w):raise ValueError(f'處理尺寸與標註不符：{src}')
+            if not cv_imwrite(target,processed):raise IOError(f'無法寫入：{target}')
+            lines=[]
             for box in rec['boxes']:
                 x1,y1,x2,y2=box['xyxy']
                 lines.append(f"{box['class_id']} {(x1+x2)/2/w:.10f} {(y1+y2)/2/h:.10f} {(x2-x1)/w:.10f} {(y2-y1)/h:.10f}")
             (stage/'labels'/split/(stem+'.txt')).write_text('\n'.join(lines)+'\n',encoding='utf-8')
-            manifest.append({'source':key,'image':f'images/{split}/{stem}.png','params':rec['params'],'boxes':rec['boxes']})
+            manifest.append({'source':key,'image':f'images/{split}/{stem}.png','boxes':rec['boxes']})
             if progress:progress(i+1,len(keys))
         # JSON is valid YAML; no additional YAML package required by this UI.
         atomic_json(stage/'data.yaml',{'path':'.','train':'images/train','val':'images/val','nc':len(names),'names':names})
+        atomic_json(stage/'preprocessing.json',{'version':1,'params':asdict(recipe)})
         atomic_json(stage/'export_manifest.json',{'version':1,'annotated_only':True,'split_policy':'source-sha256-order','records':manifest})
         if cancel and cancel.is_set():raise InterruptedError('已取消匯出')
         stage.rename(dest);return dest
@@ -171,20 +268,22 @@ def export_dataset(workspace,destination,val_fraction=.2,progress=None,cancel=No
         if stage.exists():shutil.rmtree(stage)
 
 
-def export_rfdetr(workspace,destination,val_fraction=.2,progress=None,cancel=None):
+def export_rfdetr(workspace,destination,val_fraction=.2,progress=None,cancel=None,recipe=None):
+    if recipe is None:recipe=read_params(workspace.data['default_params'])
     dest=Path(destination).resolve()
     if dest.exists() or not disjoint(dest,workspace.root) or not disjoint(dest,workspace.data['source']):
         raise ValueError('請使用獨立的新資料夾匯出')
     dest.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.rfdetr-export-',dir=dest.parent) as temp:
         temp=Path(temp)
-        intermediate=export_dataset(workspace,temp/'yolo',val_fraction,progress,cancel)
+        intermediate=export_dataset(workspace,temp/'yolo',val_fraction,progress,cancel,recipe)
         manifest=json.loads((intermediate/'export_manifest.json').read_text(encoding='utf-8'))
         names=workspace.data['classes']
         used=sorted({b['class_id'] for r in manifest['records'] for b in r['boxes']})
         mapping={old:new for new,old in enumerate(used)}
         categories=[{'id':mapping[i],'name':names[i],'supercategory':'none'} for i in used]
         result=temp/'result';result.mkdir()
+        if recipe is not None:atomic_json(result/'preprocessing.json',{'version':1,'params':asdict(recipe)})
         train_used=set()
         for source_split,target_split in [('train','train'),('val','valid')]:
             folder=result/target_split;folder.mkdir()
@@ -236,6 +335,7 @@ class ReviewUI(SharedLayers,BaseUI):
         self._list_states={}
         self._preview_cache_key=None
         self._preview_cache_image=None
+        self.recipe_edit=False
         self.workspace=None; self.boxes=[]; self.selected=None; self.drag=None; self.loading_params=False
         self.jobs=queue.Queue(); self.worker=None; self.cancel=threading.Event(); self.undo_boxes=None
         super().__init__(root,start_folder)
@@ -251,7 +351,7 @@ class ReviewUI(SharedLayers,BaseUI):
         ttk.Label(header,text='瑕疵影像工作室',font=('Microsoft JhengHei UI',18,'bold')).pack(side='left')
         ttk.Label(header,text='  01 調整影像   /   02 右側框選   /   03 匯出已標註資料').pack(side='left',padx=16)
         tools=ttk.Frame(self.root,padding=(16,0,16,8));tools.pack(fill='x')
-        for text,cmd in [('開啟原圖',self.choose_folder),('建立標註工作區',self.new_workspace),('開啟標註工作區',self.open_workspace),('載入參數',self.load_params),('儲存參數',self.save_params)]:
+        for text,cmd in [('開啟原圖',self.choose_folder),('切圖 1024',self.make_tiles),('建立標註工作區',self.new_workspace),('開啟標註工作區',self.open_workspace),('載入參數',self.load_params),('儲存參數',self.save_params)]:
             ttk.Button(tools,text=text,command=cmd).pack(side='left',padx=(0,5))
         ttk.Button(tools,text='開啟日誌',command=self.open_logs).pack(side='right',padx=5)
         ttk.Button(tools,text='匯出訓練資料集',style='Accent.TButton',command=self.export_training).pack(side='right')
@@ -277,6 +377,8 @@ class ReviewUI(SharedLayers,BaseUI):
         bar=ttk.Frame(center);bar.pack(fill='x');self.tool_var=tk.StringVar(value='draw')
         for text,value in [('畫框','draw'),('選取 / 調整框','edit'),('平移','pan')]:ttk.Radiobutton(bar,text=text,variable=self.tool_var,value=value).pack(side='left',padx=4)
         ttk.Button(bar,text='適應視窗',command=lambda:self.zoom_var.set(1.)).pack(side='right')
+        self.measure_var=tk.StringVar(value='原圖：—　｜　框選：—')
+        ttk.Label(center,textvariable=self.measure_var,foreground='#176b87').pack(anchor='w')
         ttk.Label(center,text='← / A 上一張 · → / D 下一張 · 滾輪縮放 · 右鍵平移 · 切圖保留觀看位置').pack(anchor='w',pady=6)
         right=ttk.Frame(main,width=275,padding=8);main.add(right,weight=2)
         tabs=ttk.Notebook(right);tabs.pack(fill='both',expand=True)
@@ -286,7 +388,7 @@ class ReviewUI(SharedLayers,BaseUI):
         self.build_layers(panel)
         ttk.Label(panel,text='處理模式').pack(anchor='w',pady=5)
         ttk.Combobox(panel,textvariable=self.mode_var,values=list(MODE_LABELS.values()),state='readonly',width=23).pack(fill='x')
-        ttk.Label(panel,text='已標註圖片鎖定處理參數。\n刪除該圖所有框後可重新調整。',wraplength=245).pack(fill='x',pady=8)
+        ttk.Label(panel,text='全工作區共用配方；匯出時才處理原圖。',wraplength=245).pack(fill='x')
         groups=[('基本影像',[('亮度','brightness',-100,100),('對比','contrast',.1,3),('Gamma','gamma',.2,3),('CLAHE','clahe_clip',0,8),('CLAHE 區塊','clahe_tile',2,32),('銳化','sharpen',0,3),('高斯模糊','blur',0,31)]),
             ('灰階瑕疵',[('形態學核心','gray_morph_kernel',3,31),('處理次數','gray_morph_iterations',0,4),('瑕疵強度','gray_morph_strength',0,2)]),
             ('進階模式',[('二值化門檻','threshold',0,255),('自適應區塊','adaptive_block',3,101),('自適應 C','adaptive_c',-30,30),('Canny 低門檻','canny_low',0,255),('Canny 高門檻','canny_high',0,255),('Sobel 核心','sobel_ksize',1,7),('Sobel 增益','sobel_gain',.1,10),('曲率增益','curvature_gain',.1,20),('灰階階數','gray_levels',2,32)])]
@@ -321,6 +423,7 @@ class ReviewUI(SharedLayers,BaseUI):
         ttk.Spinbox(export,from_=1,to=99,textvariable=self.val_var,width=8).pack(anchor='w',pady=5)
         ttk.Button(export,text='匯出 RF-DETR COCO',style='Accent.TButton',command=lambda:self.export_training(rfdetr=True)).pack(fill='x',pady=8)
         ttk.Button(export,text='匯出 YOLO TXT',command=self.export_training).pack(fill='x',pady=4)
+        ttk.Button(export,text='沿用標註，以新 JSON 匯出 RF-DETR',command=lambda:self.export_training(True,True)).pack(fill='x',pady=4)
         ttk.Separator(export).pack(fill='x',pady=16)
         ttk.Label(export,text='一般處理圖（不加入訓練集）').pack(anchor='w')
         ttk.Button(export,text='批次輸出尚未標註圖片',command=self.batch_export).pack(fill='x',pady=8)
@@ -418,12 +521,23 @@ class ReviewUI(SharedLayers,BaseUI):
     def current_key(self):
         return self.image_key(self.images[self.current_index]) if 0<=self.current_index<len(self.images) else None
 
-    def record(self):return self.workspace.data['records'].get(self.current_key()) if self.workspace else None
+    def record(self):
+        return self.workspace.data['records'].get(self.current_key()) if self.workspace and not self.recipe_edit else None
+
 
     @traced('ui.reload_folder')
     def reload_folder(self):
         if self.workspace and Path(self.folder_var.get()).resolve()!=Path(self.workspace.data['source']).resolve():
             self.workspace=None;self.workspace_var.set('已切換來源 · 請建立或開啟對應工作區')
+        source=self.folder_var.get()
+        if self.workspace is None and source:
+            try:
+                ws=linked_workspace(source)
+                if ws is not None:
+                    self.recursive_var.set(ws.data['recursive']);self.workspace=ws
+                    self.workspace_var.set(f'已自動載入工作區：{ws.root}')
+            except Exception as exc:
+                self.workspace_var.set(f'無法載入已記住的工作區：{exc}。請手動開啟工作區重新連結。')
         self.current_processed_bgr=None;self.boxes=[];self.drag=None
         self._list_states={}
         super().reload_folder();self.refresh_list()
@@ -447,6 +561,11 @@ class ReviewUI(SharedLayers,BaseUI):
 
     @traced('ui.load_current_image')
     def load_current_image(self):
+        if self.workspace is not getattr(self,'_recipe_workspace',None):
+            self._recipe_workspace=self.workspace
+            if self.workspace and 'default_params' in self.workspace.data:
+                self.set_params(read_params(self.workspace.data['default_params']))
+        self.recipe_edit=False
         self._pending_view=self.capture_view()
         if self.update_after_id:
             self.root.after_cancel(self.update_after_id);self.update_after_id=None
@@ -463,7 +582,8 @@ class ReviewUI(SharedLayers,BaseUI):
             if image is None:raise ValueError(f'無法讀取：{path}')
             self.current_bgr=image;rec=self.record()
             if rec:
-                self.boxes=copy.deepcopy(rec['boxes']);self.set_params(read_params(rec['params']))
+                if image.shape[:2]!=(rec['height'],rec['width']):raise ValueError('原圖尺寸與標註不符')
+                self.boxes=copy.deepcopy(rec['boxes'])
             h,w=image.shape[:2]
             self.status_var.set(f'{self.current_index+1}/{len(self.images)}  {path.name}  {w}x{h} · 正在更新雙側預覽')
             log('FRAME_LOAD generation=%s source=%s',self._frame_serial,path)
@@ -479,19 +599,9 @@ class ReviewUI(SharedLayers,BaseUI):
         self.update_after_id=None
         if self.drag:return
         try:
-            rec=self.record()
-            if rec:
-                expected=read_params(rec['params'])
-                if asdict(self.params())!=asdict(expected):
-                    self.set_params(expected);self.status_var.set('已標註圖片鎖定處理參數；刪除全部框後可重新調整。')
-                cache_key=('sample',str(self.workspace.root),rec['sample'])
-                if self._preview_cache_key==cache_key:
-                    processed=self._preview_cache_image
-                else:
-                    with span('preview.read_snapshot'):
-                        processed=cv_imread(self.workspace.sample_path(rec))
-            elif self.current_bgr is not None:
+            if self.current_bgr is not None:
                 params=read_params(asdict(self.params()))
+                if self.workspace:self.workspace.set_recipe(params)
                 cache_key=('processed',self._frame_serial,self.current_key(),tuple(asdict(params).items()))
                 if self._preview_cache_key==cache_key:
                     processed=self._preview_cache_image
@@ -504,8 +614,9 @@ class ReviewUI(SharedLayers,BaseUI):
             zoom=float(self.zoom_var.get())
             view=self._pending_view if self._pending_view is not None else self.capture_view()
             # Prepare both photos before publishing either side.
-            original_photo=photo_from_bgr(self._fit_for_canvas(self.current_bgr,self.original_canvas,zoom))
-            processed_photo=photo_from_bgr(self._fit_for_canvas(processed,self.processed_canvas,zoom))
+            scale=min(50.,self.fit_scale()*zoom)
+            original_photo=ViewTile(self.current_bgr,scale)
+            processed_photo=ViewTile(processed,scale)
             self.original_photo=original_photo;self.processed_photo=processed_photo
             self.current_processed_bgr=processed
             self._draw_on_canvas(self.original_canvas,original_photo)
@@ -514,8 +625,9 @@ class ReviewUI(SharedLayers,BaseUI):
             self._apply_zoom_anchor()
             self._displayed_frame=self._frame_serial;self.draw_boxes()
             log('FRAME_DISPLAY generation=%s source=%s zoom=%s',self._frame_serial,self.current_key(),zoom)
-            acceleration = ' · 已儲存快照（參數鎖定）' if rec else f' · 預覽／輸出：{self.preview_layer.get()}'
-            self.status_var.set(f'{self.current_index+1}/{len(self.images)}  {self.images[self.current_index].name} · 雙側預覽已同步{acceleration}')
+            acceleration=f' · 工作區共用配方／輸出：{self.preview_layer.get()}'
+            depth='Mono12' if self.current_bgr.dtype==np.uint16 else '8-bit'
+            self.status_var.set(f'{self.current_index+1}/{len(self.images)}  {self.images[self.current_index].name} · {depth} · {scale:.0%} · 雙側預覽已同步{acceleration}')
         except Exception as exc:
             self.diagnostics.logger.exception('PREVIEW_FAILED')
             self._displayed_frame=None;self.current_processed_bgr=None
@@ -567,11 +679,19 @@ class ReviewUI(SharedLayers,BaseUI):
         self.draw_boxes()
 
     def pan_motion(self,event):
-        event.widget.scan_dragto(event.x,event.y,gain=1)
+        source=event.widget
+        source.scan_dragto(event.x,event.y,gain=1)
+        if self.original_photo is not None and self.processed_photo is not None:
+            peer=self.original_canvas if source is self.processed_canvas else self.processed_canvas
+            # Both canvases share the virtual image geometry. Copy absolute
+            # offsets so an earlier independent scrollbar move cannot cause drift.
+            peer.xview_moveto(source.xview()[0])
+            peer.yview_moveto(source.yview()[0])
         self.cursor_motion(event)
 
     def _clear_canvas(self,canvas):
         super()._clear_canvas(canvas)
+        self.measure_var.set('原圖：—　｜　框選：—')
         if canvas is self.processed_canvas and canvas is not None:
             canvas.configure(cursor='crosshair')
 
@@ -609,7 +729,19 @@ class ReviewUI(SharedLayers,BaseUI):
         canvas.create_rectangle(*coords,outline='#0b1220',width=6,tags=tag)
         canvas.create_rectangle(*coords,outline=color,width=3,tags=tag)
 
+    def update_measurement(self,coords=None):
+        image=self.current_bgr
+        size='—' if image is None else f'{image.shape[1]} × {image.shape[0]} px'
+        if coords is None and self.selected is not None and 0<=self.selected<len(self.boxes):
+            coords=self.boxes[self.selected]['xyxy']
+        box='—'
+        if image is not None and coords is not None:
+            x1,y1,x2,y2=coords
+            box=f'{abs(x2-x1):.1f} × {abs(y2-y1):.1f} px'
+        self.measure_var.set(f'原圖：{size}　｜　框選（寬 × 高）：{box}')
+
     def draw_boxes(self):
+        self.update_measurement()
         c=self.processed_canvas;c.delete('boxes')
         if self.current_processed_bgr is None or self.processed_photo is None:return
         h,w=self.current_processed_bgr.shape[:2];sx=self.processed_photo.width()/w;sy=self.processed_photo.height()/h
@@ -639,8 +771,24 @@ class ReviewUI(SharedLayers,BaseUI):
         return max(0,min(w,x)),max(0,min(h,y))
 
     def on_canvas_wheel(self,event):
-        if self.drag:return "break"
-        return super().on_canvas_wheel(event)
+        if self.drag or self.processed_photo is None:return 'break'
+        c=event.widget;p=self.processed_photo
+        self.zoom_anchor=(c.canvasx(event.x)/p.width(),c.canvasy(event.y)/p.height(),event.x,event.y)
+        fit=self.fit_scale()
+        self.zoom_var.set(max(.25,min(50/fit,self.zoom_var.get()*(1.25 if event.delta>0 else .8))))
+        return 'break'
+
+    def fit_scale(self):
+        h,w=self.current_bgr.shape[:2]
+        return min(1.,*(min(max(1,c.winfo_width()-4)/w,max(1,c.winfo_height()-4)/h)
+                        for c in (self.original_canvas,self.processed_canvas)))
+
+    def _apply_zoom_anchor(self):
+        if not self.zoom_anchor:return
+        x,y,px,py=self.zoom_anchor
+        self.zoom_anchor=None
+        for c,p in ((self.original_canvas,self.original_photo),(self.processed_canvas,self.processed_photo)):
+            c.xview_moveto(x-px/p.width());c.yview_moveto(y-py/p.height())
 
     @traced('ui.press')
     def press(self,event):
@@ -650,9 +798,11 @@ class ReviewUI(SharedLayers,BaseUI):
         if self.update_after_id:
             self.root.after_cancel(self.update_after_id);self.update_after_id=None;self.update_preview()
         p=self.point(event)
+        if self.recipe_edit or self.inspect_only():return
         if p is None or not self.ensure_workspace():return
         self.remember_edit()
-        if self.tool_var.get()=='draw':self.selected=None;self.drag=('draw',p)
+        if self.tool_var.get()=='draw':
+            self.selected=None;self.drag=('draw',p);self.update_measurement((*p,*p))
         else:
             self.selected=None
             h,w=self.current_processed_bgr.shape[:2];tol=9*w/self.processed_photo.width()
@@ -669,12 +819,13 @@ class ReviewUI(SharedLayers,BaseUI):
         self.cursor_motion(event)
         if not self.drag:return
         kind=self.drag[0]
-        if kind=='pan':event.widget.scan_dragto(event.x,event.y,gain=1);return
+        if kind=='pan':self.pan_motion(event);return
         p=self.point(event,True)
         if p is None:return
         if kind=='draw':
             c=self.processed_canvas;c.delete('draft');h,w=self.current_processed_bgr.shape[:2]
             sx=self.processed_photo.width()/w;sy=self.processed_photo.height()/h;a=self.drag[1]
+            self.update_measurement((*a,*p))
             self.draw_contrast_box(c,(a[0]*sx,a[1]*sy,p[0]*sx,p[1]*sy),'#ff36d2','draft')
             c.tag_raise('annotation_cursor')
         elif self.selected is not None:
@@ -731,6 +882,7 @@ class ReviewUI(SharedLayers,BaseUI):
         self.drag=None
         try:
             if candidate is not None:
+                self.update_measurement(candidate)
                 generation=self._frame_serial;class_id=self.choose_box_class()
                 if class_id is not None and generation==self._frame_serial:
                     self.boxes.append({'class_id':class_id,'xyxy':candidate});self.selected=len(self.boxes)-1;self.persist()
@@ -738,17 +890,14 @@ class ReviewUI(SharedLayers,BaseUI):
             elif kind in ('move','resize'):self.persist()
         finally:
             self.processed_canvas.delete('draft')
+            self.update_measurement()
             self.draw_annotation_cursor()
 
     @traced('ui.persist')
     def persist(self):
         try:
             self.workspace.put(self.current_key(),self.current_processed_bgr,self.params(),self.boxes)
-            rec=self.record()
-            if rec:
-                self._preview_cache_key=('sample',str(self.workspace.root),rec['sample'])
-                self._preview_cache_image=self.current_processed_bgr
-            self.status_var.set('已自動儲存處理圖與標註；未標註圖片不會進入訓練集。')
+            self.status_var.set('已儲存框與類別；訓練圖片將在匯出時產生。')
         except Exception as exc:
             self.diagnostics.logger.exception('ANNOTATION_SAVE_FAILED')
             self.boxes=copy.deepcopy(self.undo_boxes or []);messagebox.showerror('儲存失敗，已還原本次框編輯',str(exc))
@@ -757,30 +906,38 @@ class ReviewUI(SharedLayers,BaseUI):
 
     def select_box(self,event=None):
         sel=self.box_list.curselection();self.selected=sel[0] if sel else None;self.draw_boxes()
+    def inspect_only(self):return False
     @traced('ui.delete_box')
     def delete_box(self):
+        if self.recipe_edit or self.inspect_only():return
         if self.selected is None:return
         self.remember_edit();self.boxes.pop(self.selected);self.selected=None;self.persist()
     @traced('ui.remember_edit')
     def remember_edit(self):
         self.undo_boxes=copy.deepcopy(self.boxes)
-        self.undo_params=self.params()
-        self.undo_image=self.current_processed_bgr
     @traced('ui.undo')
     def undo(self):
+        if self.recipe_edit or self.inspect_only():return
         if self.undo_boxes is None or not self.workspace:return
-        old_boxes=copy.deepcopy(self.boxes);old_params=self.params();old_image=self.current_processed_bgr
+        old_boxes=copy.deepcopy(self.boxes)
         self.boxes=copy.deepcopy(self.undo_boxes)
-        self.set_params(self.undo_params);self.current_processed_bgr=self.undo_image
-        self.undo_boxes=old_boxes;self.undo_params=old_params;self.undo_image=old_image
+        self.undo_boxes=old_boxes
         self.selected=None;self.persist();self.schedule_update(1)
     def reclassify(self):
+        if self.recipe_edit or self.inspect_only():return
         if self.selected is None:return
         self.remember_edit()
         self.boxes[self.selected]['class_id']=self.workspace.data['classes'].index(self.class_var.get());self.persist()
     def ensure_workspace(self):
         if not self.workspace:self.new_workspace()
         return self.workspace is not None
+
+    def remember_workspace(self):
+        try:
+            atomic_json(Path(self.workspace.data['source'])/LINK_FILE,
+                        {'version':1,'workspace':str(self.workspace.root)})
+        except OSError as exc:
+            messagebox.showwarning('無法記住工作區',f'工作區已開啟，但無法將位置寫入原圖資料夾：{exc}')
     @traced('ui.new_workspace')
     def new_workspace(self):
         if not self.images:messagebox.showinfo('工作區','請先開啟原圖資料夾');return
@@ -789,6 +946,7 @@ class ReviewUI(SharedLayers,BaseUI):
         try:
             if (Path(path)/'project.json').exists():raise ValueError('此資料夾已有工作區，請使用「開啟標註工作區」')
             self.workspace=Workspace(path,self.folder_var.get(),self.recursive_var.get())
+            self.remember_workspace()
             self.workspace_var.set(f'自動儲存工作區：{self.workspace.root}');self.boxes=[];self.selected=None;self.refresh_boxes();self.refresh_list()
         except Exception as exc:
             self.diagnostics.logger.exception('WORKSPACE_CREATE_FAILED')
@@ -800,6 +958,7 @@ class ReviewUI(SharedLayers,BaseUI):
         try:
             ws=Workspace(path);self.folder_var.set(ws.data['source']);self.recursive_var.set(ws.data['recursive']);self.workspace=ws
             self.workspace_var.set(f'自動儲存工作區：{ws.root}');self.reload_folder();self.refresh_boxes()
+            self.remember_workspace()
         except Exception as exc:messagebox.showerror('開啟失敗',str(exc))
     @traced('ui.save_workspace')
     def save_workspace(self):
@@ -853,8 +1012,16 @@ class ReviewUI(SharedLayers,BaseUI):
         if not dest:return
         from pinhole_processing import average_frames
         self.launch_job(lambda:average_frames([Path(p) for p in paths],cv_imread,cv_imwrite,dest,self.cancel))
+    def make_tiles(self):
+        if not self.images:messagebox.showinfo('切圖','請先開啟原圖資料夾');return
+        overlap=simpledialog.askinteger('標註前切圖','整個資料夾切成 1024×1024，不縮放。\n重疊率 %（0：2048 切兩段；50：切三段）\n完成後用「開啟原圖」開啟切片資料夾，再建立新工作區。',initialvalue=50,minvalue=0,maxvalue=75)
+        if overlap is None:return
+        dest=self.destination('tiles1024')
+        if dest:
+            files=list(self.images)
+            self.launch_job(lambda:export_tiles(files,dest,overlap,self.cancel,lambda i,n:self.jobs.put(('progress',(i,n)))))
+
     def load_params(self):
-        if self.boxes:messagebox.showinfo('參數已鎖定','請切換到尚未標註圖片，或先刪除此圖所有框');return
         path=filedialog.askopenfilename(filetypes=[('JSON','*.json')])
         if path:
             try:self.set_params(read_params(json.loads(Path(path).read_text(encoding='utf-8'))));self.schedule_update(1)
@@ -874,16 +1041,23 @@ class ReviewUI(SharedLayers,BaseUI):
             except Exception as exc:self.jobs.put(('error',str(exc)))
         self.worker=threading.Thread(target=run,daemon=True);self.worker.start()
     @traced('ui.export_training')
-    def export_training(self, rfdetr=False):
+    def export_training(self, rfdetr=False, alternate=False):
         if not self.workspace or len(self.workspace.data['records'])<2:messagebox.showinfo('需要標註圖片','至少標註兩張圖片才能匯出可訓練資料集');return
         try:
             ratio=int(self.val_var.get())/100
             if not 0<ratio<1:raise ValueError()
         except Exception:messagebox.showerror('比例無效','請輸入 1–99');return
+        try:recipe=read_params(asdict(self.params()))
+        except Exception as exc:messagebox.showerror('參數錯誤',str(exc));return
+        if alternate:
+            path=filedialog.askopenfilename(title='選擇套用至原圖的新配方',filetypes=[('JSON','*.json')])
+            if not path:return
+            try:recipe=read_params(json.loads(Path(path).read_text(encoding='utf-8-sig')))
+            except Exception as exc:messagebox.showerror('參數無法載入',str(exc));return
         dest=self.destination('rfdetr_dataset' if rfdetr else 'annotated_dataset')
         if dest:
             snapshot=copy.copy(self.workspace);snapshot.data=copy.deepcopy(self.workspace.data)
-            self.launch_job(lambda:(export_rfdetr if rfdetr else export_dataset)(snapshot,dest,ratio,lambda i,n:self.jobs.put(('progress',(i,n))),self.cancel))
+            self.launch_job(lambda:(export_rfdetr if rfdetr else export_dataset)(snapshot,dest,ratio,lambda i,n:self.jobs.put(('progress',(i,n))),self.cancel,recipe))
     def export_processed_files(self,files,params,dest):
         stage=Path(tempfile.mkdtemp(prefix='.processed-building-',dir=dest.parent))
         try:
@@ -908,7 +1082,6 @@ class ReviewUI(SharedLayers,BaseUI):
         dest=self.destination('unannotated_processed')
         if dest:self.launch_job(lambda:self.export_processed_files(files,params,dest))
     def save_processed(self):
-        if self.boxes:messagebox.showinfo('已標註圖片','此圖與標註已存入工作區，請使用「匯出訓練資料集」');return
         if self.current_bgr is None:return
         try:params=read_params(asdict(self.params()))
         except Exception as exc:messagebox.showerror('參數錯誤',str(exc));return
@@ -931,7 +1104,22 @@ class ReviewUI(SharedLayers,BaseUI):
 
     @traced('preview.canvas_draw')
     def _draw_on_canvas(self,canvas,photo):
-        return super()._draw_on_canvas(canvas,photo)
+        canvas.delete('all')
+        if not hasattr(canvas,'_tile_pending'):
+            canvas._tile_pending=False
+            def repaint():
+                canvas._tile_pending=False
+                p=self.original_photo if canvas is self.original_canvas else self.processed_photo
+                if isinstance(p,ViewTile):p.paint(canvas)
+            def notify(command,*args):
+                canvas.tk.call(command,*args)
+                if not canvas._tile_pending:
+                    canvas._tile_pending=True;canvas.after_idle(repaint)
+            for axis in ('x','y'):
+                option=axis+'scrollcommand';command=canvas.cget(option)
+                canvas.configure(**{option:lambda *args,cmd=command:notify(cmd,*args)})
+        canvas.configure(scrollregion=(0,0,photo.width(),photo.height()))
+        photo.paint(canvas)
 
     def open_logs(self):
         import os
@@ -940,6 +1128,9 @@ class ReviewUI(SharedLayers,BaseUI):
 
     def close(self):
         if self.worker and self.worker.is_alive():self.cancel.set();self.status_var.set('正在取消匯出，請稍後再關閉');return
+        if self.workspace and self.current_bgr is not None:
+            try:self.workspace.set_recipe(read_params(asdict(self.params())))
+            except Exception as exc:messagebox.showerror('配方未保存',str(exc));return
         for token in (self.update_after_id,getattr(self,'poll_after_id',None)):
             if token:
                 try:self.root.after_cancel(token)

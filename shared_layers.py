@@ -47,7 +47,8 @@ class SharedLayers:
         s=self._layer_banks[self._layer_index]
         self.loading_params=True
         try:
-            p=ProcessingParams(**s['params']) if s['kind']=='process' else ProcessingParams(mode='HSV Filter')
+            # Old recipes may contain the retired experimental AlongSub cap.
+            p=ProcessingParams(**{k:v for k,v in s['params'].items() if k!='along_mad_cap'}) if s['kind']=='process' else ProcessingParams(mode='HSV Filter')
             self._set_panel_params(p)
             self.loading_params=True
             self.layer_enabled.set(s['enabled'])

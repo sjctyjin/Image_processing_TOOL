@@ -27,7 +27,15 @@ def analyze(gray,p):
         band=cv2.erode(band,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(size,size)),borderType=cv2.BORDER_CONSTANT,borderValue=0)
     smooth=cv2.GaussianBlur(g,(0,0),p.pin_smooth) if p.pin_smooth>0 else g
     kernel=int(p.pin_background)|1
-    bg=cv2.medianBlur(gray,kernel).astype(np.float32)
+    if gray.dtype==np.float32 and kernel>5:
+        padded=np.pad(gray,kernel//2,mode='edge')
+        windows=np.lib.stride_tricks.sliding_window_view(padded,(kernel,kernel))
+        bg=np.empty_like(gray)
+        # Tile to bound the working memory for a full-resolution exact median.
+        for y in range(0,gray.shape[0],4):
+            for x in range(0,gray.shape[1],128):
+                bg[y:y+4,x:x+128]=np.median(windows[y:y+4,x:x+128],axis=(-2,-1))
+    else:bg=cv2.medianBlur(gray,kernel).astype(np.float32)
     delta=np.maximum(bg-smooth,0)
     score=delta/np.maximum(bg,1)
     candidates=((band>0)&(delta>=p.pin_abs)&(score>=p.pin_relative)&(delta>0)).astype(np.uint8)
@@ -71,12 +79,13 @@ def average_frames(paths,read,write,destination,cancel):
         if cancel.is_set():raise RuntimeError('已取消多張平均')
         image=read(path)
         if image is None:raise ValueError(f'無法讀取 {path}')
-        if shape is None:shape=image.shape;total=np.zeros(shape,np.float64)
+        if shape is None:shape=image.shape;dtype=image.dtype;total=np.zeros(shape,np.float64)
+        if image.dtype!=dtype:raise ValueError('不可混合不同位深的圖片做平均')
         if image.shape!=shape:raise ValueError('圖片尺寸不同，不能直接平均')
         total+=image
     if len(paths)<2:raise ValueError('至少兩張圖片')
     destination.mkdir(parents=True,exist_ok=False)
-    result=np.clip(np.rint(total/len(paths)),0,255).astype(np.uint8)
+    result=np.rint(total/len(paths)).astype(dtype)
     if not write(destination/'averaged.png',result):raise IOError('平均圖寫入失敗')
     (destination/'sources.json').write_text(json.dumps({'sources':[str(p) for p in paths],'alignment':'user-confirmed; no registration','count':len(paths)},ensure_ascii=False,indent=2),encoding='utf-8')
     return destination

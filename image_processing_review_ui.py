@@ -145,6 +145,9 @@ class ProcessingParams:
     gray_morph_iterations: int = 1
     gray_morph_strength: float = 0.6
     feature_sigma: float = 1.0
+    capped_mad: float = 2.0
+    illum_sigma_x: float = 14.0
+    illum_sigma_y: float = 48.0
     feature_sigma_max: float = 3.0
     tensor_rho: float = 4.0
     feature_energy: float = 2.0
@@ -170,12 +173,18 @@ def cv_imread(path: Path) -> Optional[np.ndarray]:
     data = np.fromfile(str(path), dtype=np.uint8)
     if data.size == 0:
         return None
+    if Path(path).suffix.lower() in ('.tif','.tiff','.png'):
+        raw=cv2.imdecode(data,cv2.IMREAD_UNCHANGED)
+        if raw is not None and raw.dtype==np.uint16:
+            from mono12_processing import decode12
+            return decode12(raw)
     return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
 def cv_imwrite(path: Path, image_bgr: np.ndarray) -> bool:
     ext = path.suffix or ".png"
-    ok, encoded = cv2.imencode(ext, image_bgr)
+    from mono12_processing import display8
+    ok, encoded = cv2.imencode(ext, display8(image_bgr))
     if not ok:
         return False
     encoded.tofile(str(path))
@@ -308,6 +317,9 @@ def apply_processing(image_bgr: np.ndarray, params: ProcessingParams) -> np.ndar
         from custom_rgb import process
         from image_review_workspace import read_params
         return process(image_bgr,params.rgb_json,read_params,apply_processing)
+    if image_bgr.dtype==np.uint16:
+        from mono12_processing import process12
+        return process12(image_bgr,params)
     enhanced = apply_enhancement(image_bgr, params)
     gray = preprocess_gray(enhanced, params.blur)
 
@@ -403,6 +415,8 @@ def fit_image(image_bgr: np.ndarray, max_width: int, max_height: int, zoom: floa
 
 
 def photo_from_bgr(image_bgr: np.ndarray) -> tk.PhotoImage:
+    from mono12_processing import display8
+    image_bgr=display8(image_bgr)
     ok, encoded = cv2.imencode(".png", image_bgr)
     if not ok:
         raise RuntimeError("Could not encode preview image.")
@@ -679,6 +693,9 @@ class ImageProcessingReviewUI:
             curvature_gain=float(self.curvature_gain_var.get()),
             gray_levels=int(self.gray_levels_var.get()),
             feature_sigma=float(self.feature_sigma_var.get()),
+            capped_mad=float(self.capped_mad_var.get()),
+            illum_sigma_x=float(self.illum_sigma_x_var.get()),
+            illum_sigma_y=float(self.illum_sigma_y_var.get()),
             feature_sigma_max=float(self.feature_sigma_max_var.get()),
             tensor_rho=float(self.tensor_rho_var.get()),
             feature_energy=float(self.feature_energy_var.get()),

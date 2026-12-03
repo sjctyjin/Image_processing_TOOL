@@ -1,5 +1,27 @@
-﻿__pycache__/
+# Python and local tooling
+__pycache__/
 *.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.coverage
+.env
+.env.local
+
+# PyInstaller output (keep .spec files and build scripts)
 build/
 dist/
+*.exe
+
+# Local diagnostics and editor/OS leftovers
 *.bak
+*.log
+*.log.[0-9]*
+Thumbs.db
+Desktop.ini
+
+# Generated annotation data (keep recipe JSONs and test fixtures)
+image_review_workspace_link.json
+tiles1024_*/
+annotated_dataset_*/
+rfdetr_dataset_*/
